@@ -1,19 +1,22 @@
 import {
   buildEncryptedParams,
   decryptResponse,
+  sha1Base64,
 } from "./crypto.js";
 
 export const TOKEN_KEY = "mi_fitness_token";
 export const LOGIN_SESSION_KEY = "mi_fitness_login_session";
 
+const XIAOMI_SERVICE_LOGIN_URL = "https://account.xiaomi.com/pass/serviceLogin";
 const XIAOMI_QR_LOGIN_URL = "https://account.xiaomi.com/longPolling/loginUrl";
 const STS_HEALTH_URL = "https://sts-hlth.io.mi.com/healthapp/sts";
 const HEALTH_API_BASE = "https://hlth.io.mi.com";
 const SERVICE_SID = "miothealth";
 
-const RELATIVES_LIST_PATH = "/app/v1/relatives/get_relative_list";
-const RELATIVES_LATEST_PATH = "/app/v1/relatives/get_latest_data";
-const RELATIVES_AGGREGATED_PATH = "/app/v1/relatives/get_aggregated_data";
+const PERSONAL_AGGREGATED_BY_TIME_PATH =
+  "/app/v1/data/get_aggregated_fitness_data_by_time";
+const DAILY_REPORT_TAG = "daily_report";
+const MAX_AGG_PAGES = 5;
 
 const API_USER_AGENT = "Android-12-3.53.1-vivo-V2284A";
 const LOGIN_USER_AGENT =
@@ -72,8 +75,10 @@ function parseMiResponse(text) {
   const body = text.startsWith("&&&START&&&")
     ? text.slice("&&&START&&&".length)
     : text;
+  // Preserve 64-bit integer nonce precision before JSON.parse.
+  const safeBody = body.replace(/"nonce"\s*:\s*(-?\d+)/g, '"nonce":"$1"');
   try {
-    return JSON.parse(body);
+    return JSON.parse(safeBody);
   } catch {
     throw new XiaomiApiError("小米登录响应不是有效 JSON");
   }
@@ -211,17 +216,97 @@ export async function getAuthStatus(env) {
   };
 }
 
-async function requireActiveToken(env) {
+async function refreshTokenWithPassToken(env, token, fetchImpl, now = Date.now()) {
+  if (!token?.pass_token || !token?.user_id) {
+    throw new XiaomiAuthError("凭证已过期且缺少 passToken，请重新扫码登录");
+  }
+  const deviceId = token.device_id || randomDeviceId();
+  const baseCookies = {
+    passToken: token.pass_token,
+    deviceId,
+    userId: String(token.user_id),
+  };
+
+  const loginUrl = new URL(XIAOMI_SERVICE_LOGIN_URL);
+  loginUrl.searchParams.set("_json", "true");
+  loginUrl.searchParams.set("sid", SERVICE_SID);
+
+  const response = await fetchImpl(loginUrl, {
+    method: "GET",
+    redirect: "manual",
+    headers: {
+      "User-Agent": LOGIN_USER_AGENT,
+      Cookie: cookieHeader(baseCookies),
+    },
+  });
+  const body = await readTextLimited(response);
+  if (!response.ok) {
+    throw new XiaomiAuthError(`passToken 自动续期失败（HTTP ${response.status}），请重新扫码登录`);
+  }
+
+  const data = parseMiResponse(body);
+  if (!data.ssecurity || !data.location || data.nonce === undefined || data.nonce === null) {
+    throw new XiaomiAuthError("passToken 已失效，请重新扫码登录");
+  }
+
+  const clientSign = encodeURIComponent(
+    await sha1Base64(`nonce=${data.nonce}&${data.ssecurity}`),
+  );
+  const locationUrl = `${data.location}&clientSign=${clientSign}`;
+  const cookies = {
+    ...baseCookies,
+    ...extractCookies(response.headers),
+  };
+  const extracted = await extractServiceToken(fetchImpl, locationUrl, cookies);
+  const updatedAt = new Date(now).toISOString();
+  const refreshed = {
+    user_id: String(data.userId || token.user_id),
+    c_user_id: data.cUserId || token.c_user_id || "",
+    service_token: extracted.serviceToken,
+    ssecurity: data.ssecurity,
+    pass_token: data.passToken || token.pass_token,
+    device_id: deviceId,
+    auth_state: "valid",
+    updated_at: updatedAt,
+    last_checked_at: updatedAt,
+    last_error: null,
+  };
+
+  await exchangeSts(fetchImpl, deviceId, extracted.cookies, now);
+  await saveToken(env, refreshed);
+  return refreshed;
+}
+
+async function requireActiveToken(env, fetchImpl = fetch) {
   const token = await loadToken(env);
   if (!token?.service_token || !token?.ssecurity) {
+    if (token?.pass_token && token?.user_id) {
+      return refreshTokenWithPassToken(env, token, fetchImpl);
+    }
     throw new XiaomiAuthError("尚未登录，请先调用 health_login_start", {
       authExpired: false,
     });
   }
   if (token.auth_state === "expired") {
+    if (token.pass_token && token.user_id) {
+      return refreshTokenWithPassToken(env, token, fetchImpl);
+    }
     throw new XiaomiAuthError("凭证已过期，请重新扫码登录");
   }
   return token;
+}
+
+async function withTokenAutoRefresh(env, fetchImpl, operation, now = Date.now()) {
+  const token = await requireActiveToken(env, fetchImpl);
+  try {
+    return await operation(token);
+  } catch (error) {
+    if (!error?.authExpired || !token.pass_token || !token.user_id) {
+      throw error;
+    }
+    const refreshed = await refreshTokenWithPassToken(env, token, fetchImpl, now);
+    return operation(refreshed);
+  }
 }
 
 async function encryptedRequest(fetchImpl, token, method, path, params) {
@@ -291,96 +376,389 @@ function responseResult(response) {
     : {};
 }
 
-async function firstRelative(env, fetchImpl) {
-  const token = await requireActiveToken(env);
-  const response = await encryptedRequest(
-    fetchImpl,
-    token,
-    "GET",
-    RELATIVES_LIST_PATH,
-  );
-  const relatives = responseResult(response).relative_list;
-  if (!Array.isArray(relatives) || relatives.length === 0) {
-    throw new XiaomiApiError("亲友列表为空");
-  }
-  const relativeUid = relatives[0]?.relative_uid;
-  const validUid =
-    (typeof relativeUid === "number" && Number.isFinite(relativeUid)) ||
-    (typeof relativeUid === "string" && /^\d+$/.test(relativeUid));
-  if (!validUid) {
-    throw new XiaomiApiError("亲友列表第一项缺少有效 UID");
-  }
-  return { token, relativeUid };
-}
-
-function normalizeLatestItem(item) {
-  const value = parseEmbeddedValue(item?.value);
-  if (value && typeof value === "object" && !Array.isArray(value)) {
-    return { time: Number(item?.time || 0), ...value };
-  }
-  return { time: Number(item?.time || 0), value };
-}
-
-export async function getLatestHealth(env, fetchImpl = fetch) {
-  const { token, relativeUid } = await firstRelative(env, fetchImpl);
-  const response = await encryptedRequest(
-    fetchImpl,
-    token,
-    "GET",
-    RELATIVES_LATEST_PATH,
-    { relative_uid: relativeUid },
-  );
-  const result = responseResult(response);
-  const items = Array.isArray(result.data_list) ? result.data_list : [];
-  const selected = {};
-  const outputNames = {
-    sleep: "sleep",
-    heart_rate: "heart_rate",
-    steps: "steps",
-  };
-  for (const item of items) {
-    if (outputNames[item?.key]) {
-      selected[outputNames[item.key]] = normalizeLatestItem(item);
-    }
-  }
-
-  return {
-    relative_uid: relativeUid,
-    latest_data_time: Number(result.latest_data_time || 0),
-    data: selected,
-    message:
-      Object.keys(selected).length === 0
-        ? "暂无睡眠、心率或步数数据（设备可能未佩戴或尚未同步）"
-        : undefined,
-  };
-}
-
-function cstTodayWindow(now, days) {
-  const shifted = new Date(now + CST_OFFSET_SECONDS * 1000);
-  const utcMidnight = Date.UTC(
-    shifted.getUTCFullYear(),
-    shifted.getUTCMonth(),
-    shifted.getUTCDate(),
-  );
-  const end = Math.floor(utcMidnight / 1000) - CST_OFFSET_SECONDS + 86400 - 1;
-  return { start: end - 86400 * days + 1, end };
-}
-
-function cstDate(timestamp) {
+function utcCalendarDate(timestamp) {
   if (!Number.isFinite(timestamp) || timestamp <= 0) return null;
-  return new Date((timestamp + CST_OFFSET_SECONDS) * 1000)
+  return new Date(timestamp * 1000).toISOString().slice(0, 10);
+}
+
+function localDate(timestamp, offsetSeconds = CST_OFFSET_SECONDS) {
+  if (!Number.isFinite(timestamp) || timestamp <= 0) return null;
+  return new Date((timestamp + offsetSeconds) * 1000)
     .toISOString()
     .slice(0, 10);
 }
 
-function normalizeSeriesItem(item) {
-  const time = Number(item?.time || 0);
-  const value = parseEmbeddedValue(item?.value);
-  const data =
-    value && typeof value === "object" && !Array.isArray(value)
-      ? value
-      : { value };
-  return { date: cstDate(time), time, ...data };
+function localIsoTime(timestamp, offsetSeconds = CST_OFFSET_SECONDS) {
+  if (!Number.isFinite(timestamp) || timestamp <= 0) return null;
+  const iso = new Date((timestamp + offsetSeconds) * 1000)
+    .toISOString()
+    .slice(0, 19);
+  const sign = offsetSeconds >= 0 ? "+" : "-";
+  const abs = Math.abs(offsetSeconds);
+  const hh = String(Math.floor(abs / 3600)).padStart(2, "0");
+  const mm = String(Math.floor((abs % 3600) / 60)).padStart(2, "0");
+  return `${iso}${sign}${hh}:${mm}`;
+}
+
+function inferDailyReportOffset(hrItems = [], sleepItems = [], fallback = CST_OFFSET_SECONDS) {
+  for (const item of hrItems) {
+    const val = parseEmbeddedValue(item?.value);
+    const latestHr = val?.latest_hr;
+    if (
+      Number.isFinite(Number(latestHr?.time)) &&
+      Number.isFinite(Number(latestHr?.dbTime)) &&
+      Number(latestHr.dbTime) > 0
+    ) {
+      return Number(latestHr.time) - Number(latestHr.dbTime);
+    }
+  }
+  for (const item of sleepItems) {
+    const val = parseEmbeddedValue(item?.value);
+    const tzQuarters = Number(val?.segment_details?.[0]?.timezone);
+    if (Number.isFinite(tzQuarters)) {
+      return tzQuarters * 900;
+    }
+  }
+  return fallback;
+}
+
+async function fetchDailyReport(
+  fetchImpl,
+  token,
+  key,
+  startMs,
+  endMs,
+  cutoffDate = null,
+) {
+  const items = [];
+  const seenDates = new Set();
+  let cursor = null;
+
+  for (let page = 0; page < MAX_AGG_PAGES; page++) {
+    const params = {
+      tag: DAILY_REPORT_TAG,
+      key,
+      startTime: startMs,
+      endTime: endMs,
+      reverse: true,
+    };
+    if (cursor) params.cursor = cursor;
+
+    const response = await encryptedRequest(
+      fetchImpl,
+      token,
+      "POST",
+      PERSONAL_AGGREGATED_BY_TIME_PATH,
+      params,
+    );
+    const result = responseResult(response);
+    const batch = Array.isArray(result.data_list) ? result.data_list : [];
+
+    for (const item of batch) {
+      const date = utcCalendarDate(Number(item?.time || 0));
+      if (!date || seenDates.has(date)) continue;
+      seenDates.add(date);
+      items.push(item);
+    }
+
+    const nextCursor = result.next_key ? String(result.next_key) : null;
+    if (!result.has_more || !nextCursor || batch.length === 0) break;
+
+    if (cutoffDate) {
+      const oldestBatchDate = utcCalendarDate(
+        Number(batch[batch.length - 1]?.time || 0),
+      );
+      if (oldestBatchDate && oldestBatchDate < cutoffDate) break;
+    }
+    cursor = nextCursor;
+  }
+
+  return items;
+}
+
+function normalizeDailyStepsItem(item) {
+  const date = utcCalendarDate(Number(item?.time || 0));
+  if (!date) return null;
+  const val = parseEmbeddedValue(item?.value);
+  return {
+    date,
+    steps: Number(val?.steps || 0),
+    distance: Number(val?.distance || 0),
+    step_calories: Number(val?.calories || 0),
+    source_sid_list: Array.isArray(item?.source_sid_list)
+      ? item.source_sid_list
+      : [],
+    _update_time: Number(item?.update_time || 0),
+  };
+}
+
+function normalizeDailyCaloriesItem(item) {
+  const date = utcCalendarDate(Number(item?.time || 0));
+  if (!date) return null;
+  const val = parseEmbeddedValue(item?.value);
+  return {
+    date,
+    calories: Number(val?.calories || 0),
+    source_sid_list: Array.isArray(item?.source_sid_list)
+      ? item.source_sid_list
+      : [],
+    _update_time: Number(item?.update_time || 0),
+  };
+}
+
+function normalizeDailyHeartRateItem(item, fallbackOffset) {
+  const date = utcCalendarDate(Number(item?.time || 0));
+  if (!date) return null;
+  const val = parseEmbeddedValue(item?.value);
+  const latestHr = val?.latest_hr;
+  const dbTime = Number(latestHr?.dbTime || 0);
+  const itemOffset =
+    Number.isFinite(Number(latestHr?.time)) && dbTime > 0
+      ? Number(latestHr.time) - dbTime
+      : fallbackOffset;
+
+  return {
+    date,
+    min_bpm: val?.min_hr ?? null,
+    max_bpm: val?.max_hr ?? null,
+    avg_bpm: val?.avg_hr ?? null,
+    resting_bpm: val?.avg_rhr ?? null,
+    latest_bpm: latestHr?.bpm ?? null,
+    latest_time: dbTime > 0 ? localIsoTime(dbTime, itemOffset) : null,
+    zones: {
+      warm_up_minutes: Number(val?.warm_up_hr_zone_duration || 0),
+      fat_burning_minutes: Number(val?.fat_burning_hr_zone_duration || 0),
+      aerobic_minutes: Number(val?.aerobic_hr_zone_duration || 0),
+      anaerobic_minutes: Number(val?.anaerobic_hr_zone_duration || 0),
+      extreme_minutes: Number(val?.extreme_hr_zone_duration || 0),
+    },
+    _update_time: Number(item?.update_time || 0),
+  };
+}
+
+function normalizeDailySleepItem(item, fallbackOffset) {
+  const date = utcCalendarDate(Number(item?.time || 0));
+  if (!date) return null;
+  const val = parseEmbeddedValue(item?.value);
+  const rawSegments = Array.isArray(val?.segment_details)
+    ? val.segment_details
+    : [];
+  const segments = rawSegments.map((seg) => {
+    const segOffset = Number.isFinite(Number(seg?.timezone))
+      ? Number(seg.timezone) * 900
+      : fallbackOffset;
+    const bedtime = Number(seg?.bedtime || 0);
+    const wakeUp = Number(seg?.wake_up_time || 0);
+    return {
+      bedtime: localIsoTime(bedtime, segOffset),
+      wake_up_time: localIsoTime(wakeUp, segOffset),
+      duration_minutes: Number(seg?.duration || 0),
+      deep_minutes: Number(seg?.sleep_deep_duration || 0),
+      light_minutes: Number(seg?.sleep_light_duration || 0),
+      rem_minutes: Number(seg?.sleep_rem_duration || 0),
+      awake_minutes: Number(seg?.sleep_awake_duration || 0),
+      awake_count: Number(seg?.awake_count || 0),
+    };
+  });
+
+  return {
+    date,
+    total_duration_minutes: Number(val?.total_duration || 0),
+    sleep_score: val?.sleep_score ?? null,
+    deep_minutes: Number(val?.sleep_deep_duration || 0),
+    light_minutes: Number(val?.sleep_light_duration || 0),
+    rem_minutes: Number(val?.sleep_rem_duration || 0),
+    awake_minutes: Number(val?.sleep_awake_duration || 0),
+    avg_hr: val?.avg_hr || null,
+    min_hr: val?.min_hr || null,
+    max_hr: val?.max_hr || null,
+    avg_spo2: val?.avg_spo2 || null,
+    segments,
+    _update_time: Number(item?.update_time || 0),
+  };
+}
+
+function normalizeDailyStressItem(item) {
+  const date = utcCalendarDate(Number(item?.time || 0));
+  if (!date) return null;
+  const val = parseEmbeddedValue(item?.value);
+  return {
+    date,
+    avg_stress: val?.avg_stress ?? null,
+    min_stress: val?.min_stress ?? null,
+    max_stress: val?.max_stress ?? null,
+    stress_scale: val?.stress_scale ?? null,
+    _update_time: Number(item?.update_time || 0),
+  };
+}
+
+function normalizeDailySpo2Item(item, fallbackOffset) {
+  const date = utcCalendarDate(Number(item?.time || 0));
+  if (!date) return null;
+  const val = parseEmbeddedValue(item?.value);
+  const latest = val?.latest_spo2;
+  const dbTime = Number(latest?.dbTime || 0);
+  const itemOffset =
+    Number.isFinite(Number(latest?.time)) && dbTime > 0
+      ? Number(latest.time) - dbTime
+      : fallbackOffset;
+  return {
+    date,
+    avg_spo2: val?.avg_spo2 ?? null,
+    min_spo2: val?.min_spo2 ?? null,
+    max_spo2: val?.max_spo2 ?? null,
+    latest_spo2: latest?.spo2 ?? null,
+    latest_time: dbTime > 0 ? localIsoTime(dbTime, itemOffset) : null,
+    _update_time: Number(item?.update_time || 0),
+  };
+}
+
+function stripInternalMeta(entry) {
+  if (!entry) return null;
+  const { _update_time, ...rest } = entry;
+  return rest;
+}
+
+export async function getLatestHealth(
+  env,
+  fetchImpl = fetch,
+  now = Date.now(),
+) {
+  const startMs = now - 2 * 86400 * 1000;
+  const conservativeCutoff = localDate(
+    Math.floor(now / 1000) - 2 * 86400,
+    -12 * 3600,
+  );
+  const {
+    userId,
+    stepsItems,
+    caloriesItems,
+    hrItems,
+    sleepItems,
+    stressItems,
+    spo2Items,
+    standItems,
+    intensityItems,
+  } = await withTokenAutoRefresh(
+    env,
+    fetchImpl,
+    async (token) => {
+      const [
+        stepsItems,
+        caloriesItems,
+        hrItems,
+        sleepItems,
+        stressItems,
+        spo2Items,
+        standItems,
+        intensityItems,
+      ] = await Promise.all([
+        fetchDailyReport(fetchImpl, token, "steps", startMs, now, conservativeCutoff),
+        fetchDailyReport(fetchImpl, token, "calories", startMs, now, conservativeCutoff),
+        fetchDailyReport(fetchImpl, token, "heart_rate", startMs, now, conservativeCutoff),
+        fetchDailyReport(fetchImpl, token, "sleep", startMs, now, conservativeCutoff),
+        fetchDailyReport(fetchImpl, token, "stress", startMs, now, conservativeCutoff),
+        fetchDailyReport(fetchImpl, token, "spo2", startMs, now, conservativeCutoff),
+        fetchDailyReport(fetchImpl, token, "valid_stand", startMs, now, conservativeCutoff),
+        fetchDailyReport(fetchImpl, token, "intensity", startMs, now, conservativeCutoff),
+      ]);
+      return {
+        userId: token.user_id,
+        stepsItems,
+        caloriesItems,
+        hrItems,
+        sleepItems,
+        stressItems,
+        spo2Items,
+        standItems,
+        intensityItems,
+      };
+    },
+    now,
+  );
+
+  const inferredOffset = inferDailyReportOffset(hrItems, sleepItems);
+  const nowSec = Math.floor(now / 1000);
+  const todayStr = localDate(nowSec, inferredOffset);
+  const yesterdayStr = localDate(nowSec - 86400, inferredOffset);
+
+  const stepsEntries = stepsItems.map(normalizeDailyStepsItem).filter(Boolean);
+  const calEntries = caloriesItems.map(normalizeDailyCaloriesItem).filter(Boolean);
+  const hrEntries = hrItems
+    .map((it) => normalizeDailyHeartRateItem(it, inferredOffset))
+    .filter(Boolean);
+  const sleepEntries = sleepItems
+    .map((it) => normalizeDailySleepItem(it, inferredOffset))
+    .filter(Boolean);
+  const stressEntries = stressItems.map(normalizeDailyStressItem).filter(Boolean);
+  const spo2Entries = spo2Items
+    .map((it) => normalizeDailySpo2Item(it, inferredOffset))
+    .filter(Boolean);
+
+  const pickTodayOrRecent = (list) =>
+    list.find((d) => d.date === todayStr) ||
+    list.find((d) => d.date >= yesterdayStr) ||
+    null;
+
+  const todaySteps = pickTodayOrRecent(stepsEntries);
+  const todayCalories = pickTodayOrRecent(calEntries);
+  const todayHeartRate = pickTodayOrRecent(hrEntries);
+  const todayStress = pickTodayOrRecent(stressEntries);
+  const recentSleep = pickTodayOrRecent(sleepEntries);
+  const recentSpo2 = pickTodayOrRecent(spo2Entries);
+
+  const standDay = standItems
+    .map((it) => ({
+      date: utcCalendarDate(Number(it?.time || 0)),
+      count: Number(parseEmbeddedValue(it?.value)?.count || 0),
+      _update_time: Number(it?.update_time || 0),
+    }))
+    .find((d) => d.date === (todaySteps?.date || todayStr));
+
+  const intensityDay = intensityItems
+    .map((it) => ({
+      date: utcCalendarDate(Number(it?.time || 0)),
+      duration_minutes: Number(parseEmbeddedValue(it?.value)?.duration || 0),
+      _update_time: Number(it?.update_time || 0),
+    }))
+    .find((d) => d.date === (todaySteps?.date || todayStr));
+
+  let maxUpdateTime = 0;
+  for (const entry of [
+    todaySteps,
+    todayCalories,
+    todayHeartRate,
+    todayStress,
+    recentSleep,
+    recentSpo2,
+    standDay,
+    intensityDay,
+  ]) {
+    if (entry?._update_time > maxUpdateTime) maxUpdateTime = entry._update_time;
+  }
+
+  const data = {};
+  if (todaySteps) data.today_steps = stripInternalMeta(todaySteps);
+  if (todayCalories) data.today_calories = stripInternalMeta(todayCalories);
+  if (todayHeartRate) data.today_heart_rate = stripInternalMeta(todayHeartRate);
+  if (todayStress) data.today_stress = stripInternalMeta(todayStress);
+  if (standDay) data.today_valid_stand = stripInternalMeta(standDay);
+  if (intensityDay) data.today_intensity = stripInternalMeta(intensityDay);
+  if (recentSleep) data.latest_sleep = stripInternalMeta(recentSleep);
+  if (recentSpo2) data.latest_spo2 = stripInternalMeta(recentSpo2);
+
+  return {
+    user_id: userId,
+    query_date: todayStr,
+    last_cloud_update_time: maxUpdateTime
+      ? localIsoTime(maxUpdateTime, inferredOffset)
+      : null,
+    data,
+    message:
+      Object.keys(data).length === 0
+        ? "最近 48 小时暂无同步数据（设备可能未佩戴或尚未同步）"
+        : undefined,
+  };
 }
 
 export async function getHealthSeries(
@@ -390,35 +768,115 @@ export async function getHealthSeries(
   fetchImpl = fetch,
   now = Date.now(),
 ) {
-  const { token, relativeUid } = await firstRelative(env, fetchImpl);
-  const { start, end } = cstTodayWindow(now, days);
-  const response = await encryptedRequest(
-    fetchImpl,
-    token,
-    "GET",
-    RELATIVES_AGGREGATED_PATH,
-    {
-      relative_uid: relativeUid,
-      key: metric,
-      tag: "daily_report",
-      start_time: start,
-      end_time: end,
-      limit: days,
-    },
-  );
-  const items = responseResult(response).data_list;
-  const data = (Array.isArray(items) ? items : [])
-    .map(normalizeSeriesItem)
-    .sort((left, right) => left.time - right.time);
+  const startMs = now - (days + 1) * 86400 * 1000;
+  const nowSec = Math.floor(now / 1000);
+  const conservativeCutoff = localDate(nowSec - (days + 1) * 86400, -12 * 3600);
+
+  const { userId, items, calorieItems, hrItems, sleepItems } =
+    await withTokenAutoRefresh(
+      env,
+      fetchImpl,
+      async (token) => {
+        if (metric === "steps") {
+          const [items, calorieItems, hrItems] = await Promise.all([
+            fetchDailyReport(fetchImpl, token, "steps", startMs, now, conservativeCutoff),
+            fetchDailyReport(fetchImpl, token, "calories", startMs, now, conservativeCutoff),
+            fetchDailyReport(fetchImpl, token, "heart_rate", startMs, now, conservativeCutoff),
+          ]);
+          return {
+            userId: token.user_id,
+            items,
+            calorieItems,
+            hrItems,
+            sleepItems: [],
+          };
+        }
+        if (metric === "heart_rate") {
+          const items = await fetchDailyReport(
+            fetchImpl,
+            token,
+            "heart_rate",
+            startMs,
+            now,
+            conservativeCutoff,
+          );
+          return {
+            userId: token.user_id,
+            items,
+            calorieItems: [],
+            hrItems: items,
+            sleepItems: [],
+          };
+        }
+        if (metric === "sleep") {
+          const items = await fetchDailyReport(
+            fetchImpl,
+            token,
+            "sleep",
+            startMs,
+            now,
+            conservativeCutoff,
+          );
+          return {
+            userId: token.user_id,
+            items,
+            calorieItems: [],
+            hrItems: [],
+            sleepItems: items,
+          };
+        }
+        throw new XiaomiApiError(`不支持的指标类型：${metric}`);
+      },
+      now,
+    );
+
+  const inferredOffset = inferDailyReportOffset(hrItems, sleepItems);
+  const todayStr = localDate(nowSec, inferredOffset);
+  const cutoffDate = localDate(nowSec - (days - 1) * 86400, inferredOffset);
+
+  let data;
+  if (metric === "steps") {
+    const calMap = new Map(
+      calorieItems
+        .map(normalizeDailyCaloriesItem)
+        .filter(Boolean)
+        .map((c) => [c.date, c]),
+    );
+    data = items
+      .map(normalizeDailyStepsItem)
+      .filter(Boolean)
+      .map((s) => {
+        const clean = stripInternalMeta(s);
+        const cal = calMap.get(clean.date);
+        return {
+          ...clean,
+          calories: cal ? cal.calories : clean.step_calories,
+        };
+      });
+  } else if (metric === "heart_rate") {
+    data = items
+      .map((it) => normalizeDailyHeartRateItem(it, inferredOffset))
+      .filter(Boolean)
+      .map(stripInternalMeta);
+  } else {
+    data = items
+      .map((it) => normalizeDailySleepItem(it, inferredOffset))
+      .filter(Boolean)
+      .map(stripInternalMeta);
+  }
+
+  data = data
+    .filter((entry) => entry.date >= cutoffDate && entry.date <= todayStr)
+    .sort((a, b) => a.date.localeCompare(b.date));
 
   return {
-    relative_uid: relativeUid,
+    user_id: userId,
     metric,
     days,
     data,
     message:
       data.length === 0
-        ? "暂无数据（设备可能未佩戴或尚未同步）"
+        ? `最近 ${days} 天暂无数据（设备可能未佩戴或尚未同步）`
         : undefined,
   };
 }

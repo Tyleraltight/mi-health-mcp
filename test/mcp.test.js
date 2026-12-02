@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   computeSignedNonce,
+  decryptData,
   encryptData,
 } from "../src/crypto.js";
 import { createWorker } from "../src/index.js";
@@ -75,9 +76,6 @@ function encryptedApiMock(routes) {
     calls.push({ url, options });
     const route = routes[url.pathname];
     if (!route) throw new Error(`unexpected network request: ${url}`);
-    const payload = typeof route === "function" ? await route(url, options) : route;
-    if (payload instanceof Response) return payload;
-
     const form =
       options.method === "POST"
         ? new URLSearchParams(options.body)
@@ -85,6 +83,15 @@ function encryptedApiMock(routes) {
     const nonce = form.get("_nonce");
     assert.ok(nonce, "encrypted Xiaomi request includes _nonce");
     const signedNonce = await computeSignedNonce(SSECURITY, nonce);
+    const encData = form.get("data");
+    const decryptedParams = encData
+      ? JSON.parse(await decryptData(signedNonce, encData))
+      : {};
+    const payload =
+      typeof route === "function"
+        ? await route(url, options, decryptedParams)
+        : route;
+    if (payload instanceof Response) return payload;
     const ciphertext = await encryptData(
       signedNonce,
       JSON.stringify(payload),
@@ -172,42 +179,81 @@ test("health_auth_status reports metadata without exposing credentials", async (
   assert.doesNotMatch(JSON.stringify(result.json), /service-token-secret|pass-token-secret|c-user-secret/);
 });
 
-test("health_latest resolves the first relative and returns only available metrics", async () => {
+test("health_latest fetches personal daily_report snapshot accurately", async () => {
   const kv = new MemoryKv({
     [TOKEN_KEY]: JSON.stringify(tokenRecord()),
   });
+  const nowMs = Date.now();
+  const shifted = new Date(nowMs + 46800 * 1000);
+  const todayUtcMidSec = Math.floor(
+    Date.UTC(shifted.getUTCFullYear(), shifted.getUTCMonth(), shifted.getUTCDate()) / 1000,
+  );
   const fetchImpl = encryptedApiMock({
-    "/app/v1/relatives/get_relative_list": {
-      code: 0,
-      result: {
-        relative_list: [
-          { relative_uid: 42, relative_note: "first" },
-          { relative_uid: 99, relative_note: "second" },
-        ],
-      },
-    },
-    "/app/v1/relatives/get_latest_data": {
-      code: 0,
-      result: {
-        latest_data_time: 1_787_558_400,
-        data_list: [
-          {
-            key: "sleep",
-            time: 1_787_500_800,
-            value: JSON.stringify({ total_duration: 455, sleep_score: 86 }),
+    "/app/v1/data/get_aggregated_fitness_data_by_time": (_url, _opts, params) => {
+      if (params.key === "steps") {
+        return {
+          code: 0,
+          result: {
+            has_more: false,
+            data_list: [
+              {
+                sid: "default",
+                tag: "daily_report",
+                key: "steps",
+                time: todayUtcMidSec,
+                update_time: Math.floor(nowMs / 1000),
+                source_sid_list: ["hlth.gen_phone", "873011290"],
+                value: JSON.stringify({ steps: 5908, distance: 2227, calories: 317 }),
+              },
+            ],
           },
-          {
-            key: "heart_rate",
-            time: 1_787_558_300,
-            value: JSON.stringify({ bpm: 72 }),
+        };
+      }
+      if (params.key === "calories") {
+        return {
+          code: 0,
+          result: {
+            has_more: false,
+            data_list: [
+              {
+                sid: "default",
+                tag: "daily_report",
+                key: "calories",
+                time: todayUtcMidSec,
+                update_time: Math.floor(nowMs / 1000),
+                source_sid_list: ["873011290", "hlth.gen_phone"],
+                value: JSON.stringify({ calories: 579 }),
+              },
+            ],
           },
-          {
-            key: "weight",
-            time: 1_787_550_000,
-            value: "{\"weight\":52.3}",
+        };
+      }
+      if (params.key === "heart_rate") {
+        const dbTime = Math.floor(nowMs / 1000) - 120;
+        return {
+          code: 0,
+          result: {
+            has_more: false,
+            data_list: [
+              {
+                sid: "default",
+                tag: "daily_report",
+                key: "heart_rate",
+                time: todayUtcMidSec,
+                update_time: Math.floor(nowMs / 1000),
+                value: JSON.stringify({
+                  avg_hr: 80,
+                  avg_rhr: 56,
+                  min_hr: 56,
+                  max_hr: 122,
+                  latest_hr: { bpm: 74, time: dbTime + 46800, dbTime },
+                }),
+              },
+            ],
           },
-        ],
-      },
+        };
+      }
+      return { code: 0, result: { has_more: false, data_list: [] } };
     },
   });
   const worker = createWorker({ fetchImpl });
@@ -219,44 +265,130 @@ test("health_latest resolves the first relative and returns only available metri
   });
   const value = JSON.parse(result.json.result.content[0].text);
 
-  assert.equal(value.relative_uid, 42);
-  assert.equal(value.data.sleep.total_duration, 455);
-  assert.equal(value.data.heart_rate.bpm, 72);
-  assert.equal("steps" in value.data, false);
-  assert.equal("weight" in value.data, false);
-  assert.equal(fetchImpl.calls.length, 2);
+  assert.equal(value.user_id, "account-user");
+  assert.equal(value.data.today_steps.steps, 5908);
+  assert.equal(value.data.today_steps.step_calories, 317);
+  assert.equal(value.data.today_calories.calories, 579);
+  assert.equal(value.data.today_heart_rate.latest_bpm, 74);
+  assert.equal(value.data.today_heart_rate.resting_bpm, 56);
+  assert.equal("latest_sleep" in value.data, false);
+  assert.equal(fetchImpl.calls.length, 8);
   assert.doesNotMatch(JSON.stringify(result.json), /service-token-secret/);
 });
 
-test("daily series defaults to seven days, accepts empty data, and rejects over 30", async () => {
+test("daily series defaults to seven days, merges calories, and rejects over 30", async () => {
   const kv = new MemoryKv({
     [TOKEN_KEY]: JSON.stringify(tokenRecord()),
   });
+  const nowMs = Date.now();
+  const shifted = new Date(nowMs + 28800 * 1000);
+  const todayUtcMidSec = Math.floor(
+    Date.UTC(shifted.getUTCFullYear(), shifted.getUTCMonth(), shifted.getUTCDate()) / 1000,
+  );
   const fetchImpl = encryptedApiMock({
-    "/app/v1/relatives/get_relative_list": {
-      code: 0,
-      result: { relative_list: [{ relative_uid: 42 }] },
-    },
-    "/app/v1/relatives/get_aggregated_data": {
-      code: 0,
-      result: { data_list: [] },
+    "/app/v1/data/get_aggregated_fitness_data_by_time": (_url, _opts, params) => {
+      if (params.key === "steps") {
+        return {
+          code: 0,
+          result: {
+            has_more: false,
+            data_list: [
+              {
+                sid: "default",
+                tag: "daily_report",
+                key: "steps",
+                time: todayUtcMidSec,
+                value: JSON.stringify({ steps: 7004, distance: 2781, calories: 320 }),
+              },
+            ],
+          },
+        };
+      }
+      if (params.key === "calories") {
+        return {
+          code: 0,
+          result: {
+            has_more: false,
+            data_list: [
+              {
+                sid: "default",
+                tag: "daily_report",
+                key: "calories",
+                time: todayUtcMidSec,
+                value: JSON.stringify({ calories: 536 }),
+              },
+            ],
+          },
+        };
+      }
+      if (params.key === "heart_rate") {
+        const dbTime = Math.floor(nowMs / 1000) - 60;
+        return {
+          code: 0,
+          result: {
+            has_more: false,
+            data_list: [
+              {
+                sid: "default",
+                tag: "daily_report",
+                key: "heart_rate",
+                time: todayUtcMidSec,
+                value: JSON.stringify({
+                  min_hr: 60,
+                  max_hr: 110,
+                  avg_hr: 82,
+                  avg_rhr: 58,
+                  latest_hr: { bpm: 80, time: dbTime + 28800, dbTime },
+                }),
+              },
+            ],
+          },
+        };
+      }
+      return { code: 0, result: { has_more: false, data_list: [] } };
     },
   });
   const worker = createWorker({ fetchImpl });
-  const valid = await callMcp(worker, envWithKv(kv), {
+
+  const sleepEmpty = await callMcp(worker, envWithKv(kv), {
     jsonrpc: "2.0",
     id: 5,
     method: "tools/call",
     params: { name: "health_sleep", arguments: {} },
   });
-  const value = JSON.parse(valid.json.result.content[0].text);
-  assert.equal(value.days, 7);
-  assert.deepEqual(value.data, []);
-  assert.match(value.message, /暂无数据/);
+  const sleepValue = JSON.parse(sleepEmpty.json.result.content[0].text);
+  assert.equal(sleepValue.days, 7);
+  assert.deepEqual(sleepValue.data, []);
+  assert.match(sleepValue.message, /暂无数据/);
+
+  const stepsRes = await callMcp(worker, envWithKv(kv), {
+    jsonrpc: "2.0",
+    id: 55,
+    method: "tools/call",
+    params: { name: "health_steps", arguments: { days: 3 } },
+  });
+  const stepsValue = JSON.parse(stepsRes.json.result.content[0].text);
+  assert.equal(stepsValue.data.length, 1);
+  assert.equal(stepsValue.data[0].steps, 7004);
+  assert.equal(stepsValue.data[0].calories, 536);
+
+  const hrRes = await callMcp(worker, envWithKv(kv), {
+    jsonrpc: "2.0",
+    id: 6,
+    method: "tools/call",
+    params: { name: "health_heart", arguments: { days: 3 } },
+  });
+  const hrValue = JSON.parse(hrRes.json.result.content[0].text);
+  assert.equal(hrValue.data.length, 1);
+  assert.equal(hrValue.data[0].min_bpm, 60);
+  assert.equal(hrValue.data[0].max_bpm, 110);
+  assert.equal(hrValue.data[0].avg_bpm, 82);
+  assert.equal(hrValue.data[0].resting_bpm, 58);
+  assert.equal(hrValue.data[0].latest_bpm, 80);
 
   const invalid = await callMcp(worker, envWithKv(kv), {
     jsonrpc: "2.0",
-    id: 6,
+    id: 7,
     method: "tools/call",
     params: { name: "health_steps", arguments: { days: 31 } },
   });
@@ -264,31 +396,9 @@ test("daily series defaults to seven days, accepts empty data, and rejects over 
   assert.match(invalid.json.result.content[0].text, /1 到 30/);
 });
 
-test("an empty relative list returns the required explicit error", async () => {
+test("a Xiaomi 401 without passToken marks the stored credential expired", async () => {
   const kv = new MemoryKv({
-    [TOKEN_KEY]: JSON.stringify(tokenRecord()),
-  });
-  const fetchImpl = encryptedApiMock({
-    "/app/v1/relatives/get_relative_list": {
-      code: 0,
-      result: { relative_list: [] },
-    },
-  });
-  const worker = createWorker({ fetchImpl });
-  const result = await callMcp(worker, envWithKv(kv), {
-    jsonrpc: "2.0",
-    id: 7,
-    method: "tools/call",
-    params: { name: "health_latest", arguments: {} },
-  });
-
-  assert.equal(result.json.result.isError, true);
-  assert.match(result.json.result.content[0].text, /亲友列表为空/);
-});
-
-test("a Xiaomi 401 marks the stored credential expired", async () => {
-  const kv = new MemoryKv({
-    [TOKEN_KEY]: JSON.stringify(tokenRecord()),
+    [TOKEN_KEY]: JSON.stringify(tokenRecord({ pass_token: "" })),
   });
   const fetchImpl = async () => new Response("unauthorized", { status: 401 });
   const worker = createWorker({ fetchImpl });
@@ -303,6 +413,88 @@ test("a Xiaomi 401 marks the stored credential expired", async () => {
   assert.equal(stored.auth_state, "expired");
   assert.equal(result.json.result.isError, true);
   assert.match(result.json.result.content[0].text, /重新扫码登录/);
+});
+
+test("expired token auto-refreshes via passToken with exact 64-bit nonce", async () => {
+  const kv = new MemoryKv({
+    [TOKEN_KEY]: JSON.stringify(tokenRecord({ auth_state: "expired" })),
+  });
+  let sawClientSign = "";
+  const nowSec = Math.floor(Date.now() / 1000);
+  const fetchImpl = async (input, options = {}) => {
+    const url = new URL(input);
+    if (url.pathname === "/pass/serviceLogin") {
+      return new Response(
+        `&&&START&&&{"ssecurity":"${SSECURITY}","userId":"account-user","cUserId":"refreshed-c-user","passToken":"refreshed-pass-token","nonce":16109412552620032,"location":"https://sts-hlth.io.mi.com/healthapp/sts?ticket=1"}`,
+        { status: 200 },
+      );
+    }
+    if (url.pathname === "/healthapp/sts") {
+      if (url.searchParams.has("clientSign")) {
+        sawClientSign = url.searchParams.get("clientSign") || "";
+        return new Response("ok", {
+          status: 200,
+          headers: { "Set-Cookie": "serviceToken=refreshed-service-token; Path=/" },
+        });
+      }
+      return new Response("ok", { status: 200 });
+    }
+    if (url.pathname === "/app/v1/data/get_aggregated_fitness_data_by_time") {
+      const form = new URLSearchParams(options.body);
+      const nonce = form.get("_nonce");
+      const signedNonce = await computeSignedNonce(SSECURITY, nonce);
+      const data = JSON.parse(await decryptData(signedNonce, form.get("data")));
+      const shifted = new Date(Date.now() + 46800 * 1000);
+      const todayUtcMidSec = Math.floor(
+        Date.UTC(shifted.getUTCFullYear(), shifted.getUTCMonth(), shifted.getUTCDate()) / 1000,
+      );
+      const payload =
+        data.key === "heart_rate"
+          ? {
+              code: 0,
+              result: {
+                has_more: false,
+                data_list: [
+                  {
+                    sid: "default",
+                    tag: "daily_report",
+                    key: "heart_rate",
+                    time: todayUtcMidSec,
+                    value: JSON.stringify({
+                      min_hr: 60,
+                      max_hr: 100,
+                      avg_hr: 75,
+                      avg_rhr: 58,
+                      latest_hr: { bpm: 78, time: nowSec - 60 + 46800, dbTime: nowSec - 60 },
+                    }),
+                  },
+                ],
+              },
+            }
+          : { code: 0, result: { has_more: false, data_list: [] } };
+      return new Response(await encryptData(signedNonce, JSON.stringify(payload)), {
+        status: 200,
+      });
+    }
+    throw new Error(`unexpected request: ${url}`);
+  };
+  const worker = createWorker({ fetchImpl });
+  const result = await callMcp(worker, envWithKv(kv), {
+    jsonrpc: "2.0",
+    id: 88,
+    method: "tools/call",
+    params: { name: "health_heart", arguments: { days: 1 } },
+  });
+
+  const value = JSON.parse(result.json.result.content[0].text);
+  assert.equal(value.data.length, 1);
+  assert.equal(value.data[0].latest_bpm, 78);
+  assert.ok(sawClientSign.length > 0);
+
+  const stored = JSON.parse(await kv.get(TOKEN_KEY));
+  assert.equal(stored.auth_state, "valid");
+  assert.equal(stored.service_token, "refreshed-service-token");
+  assert.equal(stored.pass_token, "refreshed-pass-token");
 });
 
 test("QR start and poll store refreshed credentials without returning them", async () => {

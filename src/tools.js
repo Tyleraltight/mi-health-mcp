@@ -30,22 +30,22 @@ const daysSchema = {
 export const TOOLS = [
   {
     name: "health_latest",
-    description: "查询第一位亲友最新的睡眠、心率和步数快照；仅返回已有数据。",
+    description: "查询本人最近 48 小时的小米运动健康官方日报快照（步数、活动卡路里、心率、压力、有效站立、中高强度活动、睡眠、血氧）；与手环和 App 统计口径一致。",
     inputSchema: emptySchema,
   },
   {
     name: "health_sleep",
-    description: "查询第一位亲友的每日睡眠序列。",
+    description: "查询本人的每日睡眠记录序列（总时长、深浅睡、REM、睡眠评分与分段明细）。",
     inputSchema: daysSchema,
   },
   {
     name: "health_heart",
-    description: "查询第一位亲友的每日心率序列。",
+    description: "查询本人的每日心率日报序列（最低/最高/平均/静息/最新心率及心率区间时长）。",
     inputSchema: daysSchema,
   },
   {
     name: "health_steps",
-    description: "查询第一位亲友的每日步数序列。",
+    description: "查询本人的每日步数与活动卡路里日报序列（与手环和 App 显示的多端融合结果一致）。",
     inputSchema: daysSchema,
   },
   {

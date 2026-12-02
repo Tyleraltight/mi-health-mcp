@@ -3,14 +3,15 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Zero-dependency Xiaomi Fitness relatives MCP server for Cloudflare Workers",
+  "description": "Zero-dependency Xiaomi Fitness personal MCP server for Cloudflare Workers",
   "engines": {
     "node": ">=20"
   },
   "scripts": {
     "test": "node --test",
     "dev": "npx wrangler dev",
-    "deploy": "npx wrangler deploy"
+    "deploy": "npx wrangler deploy",
+    "deploy:local": "npx wrangler deploy -c wrangler.local.toml"
   },
   "devDependencies": {
     "wrangler": "^4.125.0"
